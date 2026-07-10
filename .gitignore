@@ -3,3 +3,9 @@ __pycache__/
 *.pyc
 .DS_Store
 student-example.html
+student-example*.html
+sample_catalog.html
+tiny-test.html
+.coverage
+htmlcov/
+.pytest_cache/
