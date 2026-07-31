@@ -1,14 +1,47 @@
 import re
-from typing import List
+import time
+from datetime import datetime, timedelta, timezone
+from typing import List, Optional
 
+import bcrypt
+import jwt
 from bs4 import BeautifulSoup
-from fastapi import FastAPI, File, HTTPException, Query, Response, UploadFile
+from fastapi import (
+    Depends,
+    FastAPI,
+    File,
+    Header,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    UploadFile,
+    status,
+)
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel
 
 app = FastAPI()
 
 app.state.students = {}
 app.state.catalog = {}
+app.state.users = {}
+app.state.rate_limits = {}
+
+security = HTTPBearer(auto_error=False)
+
+JWT_SECRET = "phase4-student-profile-secret-key-very-long-safe-string"
+JWT_ALGORITHM = "HS256"
+TOKEN_EXPIRE_MINUTES = 240
+RATE_LIMIT_WINDOW_SECONDS = 60
+RATE_LIMIT_MAX_REQUESTS = 10
+GRADUATION_CREDIT_TARGET = 120
+RECOMMENDATION_START_TERM = "26F"
+
+
+class AuthRequest(BaseModel):
+    username: str
+    password: str
 
 
 class HistoryCourse(BaseModel):
@@ -89,7 +122,6 @@ def course_codes_from_text(value):
 
 def term_key(term):
     term = clean_text(term).upper()
-
     match = re.fullmatch(r"(\d{2})(SP|W|S|F)", term)
 
     if match is None:
@@ -108,6 +140,24 @@ def term_key(term):
     return (year, season_order.get(season, 999))
 
 
+def next_recommendation_term(term):
+    year, season_number = term_key(term)
+
+    if season_number == 4:
+        return f"{year + 1:02d}W"
+
+    if season_number == 1:
+        return f"{year:02d}SP"
+
+    if season_number == 2:
+        return f"{year:02d}S"
+
+    if season_number == 3:
+        return f"{year:02d}F"
+
+    return f"{year + 1:02d}W"
+
+
 def grade_rank(grade):
     grade = clean_text(grade).upper()
 
@@ -123,11 +173,153 @@ def grade_rank(grade):
     return 2
 
 
+def hash_password(password):
+    password_bytes = password.encode("utf-8")
+    hashed = bcrypt.hashpw(password_bytes, bcrypt.gensalt())
+    return hashed.decode("utf-8")
+
+
+def verify_password(password, password_hash):
+    password_bytes = password.encode("utf-8")
+    hash_bytes = password_hash.encode("utf-8")
+    return bcrypt.checkpw(password_bytes, hash_bytes)
+
+
+def seed_admin_user():
+    if "admin" in app.state.users:
+        return
+
+    app.state.users["admin"] = {
+        "password_hash": hash_password("admin"),
+        "role": "admin",
+    }
+
+
+seed_admin_user()
+
+
+def create_access_token(username, role):
+    expires_at = datetime.now(timezone.utc) + timedelta(minutes=TOKEN_EXPIRE_MINUTES)
+
+    payload = {
+        "sub": username,
+        "role": role,
+        "exp": expires_at,
+    }
+
+    return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
+
+
+def unauthorized():
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Unauthorized",
+    )
+
+
+def decode_token(token):
+    try:
+        payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+    except jwt.PyJWTError:
+        unauthorized()
+
+    username = payload.get("sub")
+    role = payload.get("role")
+
+    if not username or username not in app.state.users:
+        unauthorized()
+
+    if role is None:
+        role = app.state.users[username]["role"]
+
+    return {
+        "username": username,
+        "role": role,
+    }
+
+
+def get_current_user(
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
+):
+    if credentials is None:
+        unauthorized()
+
+    if credentials.scheme.lower() != "bearer":
+        unauthorized()
+
+    return decode_token(credentials.credentials)
+
+
+def get_optional_user(authorization: Optional[str] = Header(default=None)):
+    if authorization is None:
+        return None
+
+    parts = authorization.split()
+
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        unauthorized()
+
+    return decode_token(parts[1])
+
+
+def require_owner(student_id, current_user):
+    if current_user["username"] != student_id:
+        unauthorized()
+
+
+def require_owner_or_admin(student_id, current_user):
+    is_owner = current_user["username"] == student_id
+    is_admin = current_user["role"] == "admin"
+
+    if not is_owner and not is_admin:
+        unauthorized()
+
+
 def get_student(student_id):
     if student_id not in app.state.students:
         raise HTTPException(status_code=404, detail="Student not found")
 
     return app.state.students[student_id]
+
+
+@app.post("/api/v1/auth/register", status_code=201)
+def register(request: AuthRequest):
+    username = clean_text(request.username)
+    password = request.password
+
+    if username == "" or password == "":
+        raise HTTPException(status_code=400, detail="Username and password required")
+
+    if username in app.state.users:
+        raise HTTPException(status_code=409, detail="Username already exists")
+
+    app.state.users[username] = {
+        "password_hash": hash_password(password),
+        "role": "student",
+    }
+
+    return {"status": "registered"}
+
+
+@app.post("/api/v1/auth/login")
+def login(request: AuthRequest):
+    username = clean_text(request.username)
+    password = request.password
+
+    if username not in app.state.users:
+        unauthorized()
+
+    user = app.state.users[username]
+
+    if not verify_password(password, user["password_hash"]):
+        unauthorized()
+
+    token = create_access_token(username, user["role"])
+
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+    }
 
 
 def get_header_map(headers):
@@ -168,7 +360,6 @@ def parse_catalog(html_text):
 
         headers = [cell.get_text() for cell in rows[0].find_all(["th", "td"])]
         header_map = get_header_map(headers)
-
         required = ["course", "title", "credits", "prerequisites", "cross_listed"]
 
         if not all(column in header_map for column in required):
@@ -259,13 +450,13 @@ def parse_transcript(html_text):
             if len(cells) <= max(columns.values()):
                 continue
 
-            status = clean_text(cells[columns["status"]].get_text())
+            status_value = clean_text(cells[columns["status"]].get_text())
             course_code = clean_text(cells[columns["course"]].get_text())
             grade = clean_text(cells[columns["grade"]].get_text())
             term = clean_text(cells[columns["term"]].get_text())
             credits = number_to_int(cells[columns["credits"]].get_text())
 
-            if status not in valid_statuses:
+            if status_value not in valid_statuses:
                 continue
 
             if term == "":
@@ -275,7 +466,7 @@ def parse_transcript(html_text):
                 "course_code": course_code,
                 "term": term,
                 "credits_earned": credits,
-                "status": status,
+                "status": status_value,
             }
 
             course_key = (normalize_code(course_code), term)
@@ -314,7 +505,13 @@ def parse_transcript(html_text):
 
 
 @app.post("/api/v1/students/{student_id}/history/import", status_code=201)
-async def import_history(student_id: str, file: UploadFile = File(...)):
+async def import_history(
+    student_id: str,
+    file: UploadFile = File(...),
+    current_user=Depends(get_current_user),
+):
+    require_owner(student_id, current_user)
+
     file_contents = await file.read()
     html_text = file_contents.decode("utf-8", errors="ignore")
 
@@ -367,6 +564,17 @@ def create_plan(student_id: str, request: PlanRequest):
     }
 
 
+@app.get("/api/v1/students/{student_id}/plan")
+def get_plan(student_id: str, current_user=Depends(get_current_user)):
+    require_owner_or_admin(student_id, current_user)
+    student = get_student(student_id)
+
+    return {
+        "student_id": student_id,
+        "plan": student["plan"],
+    }
+
+
 @app.put("/api/v1/students/{student_id}/plan")
 def update_plan(student_id: str, request: PlanRequest):
     student = get_student(student_id)
@@ -390,7 +598,8 @@ def delete_plan(student_id: str):
 
 
 @app.get("/api/v1/students/{student_id}/profile")
-def get_profile(student_id: str):
+def get_profile(student_id: str, current_user=Depends(get_current_user)):
+    require_owner_or_admin(student_id, current_user)
     student = get_student(student_id)
 
     return {
@@ -536,11 +745,43 @@ def calculate_total_planned(plan):
     return total
 
 
+def apply_rate_limit(request, current_user):
+    if current_user is not None:
+        identity = current_user["username"]
+    elif request.client is not None:
+        identity = request.client.host
+    else:
+        identity = "unknown-client"
+
+    key = f"audit-report:{identity}"
+    now = time.time()
+
+    recent_requests = []
+
+    for timestamp in app.state.rate_limits.get(key, []):
+        if now - timestamp < RATE_LIMIT_WINDOW_SECONDS:
+            recent_requests.append(timestamp)
+
+    if len(recent_requests) >= RATE_LIMIT_MAX_REQUESTS:
+        app.state.rate_limits[key] = recent_requests
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too Many Requests",
+        )
+
+    recent_requests.append(now)
+    app.state.rate_limits[key] = recent_requests
+
+
 @app.get("/api/v1/students/{student_id}/audit-report")
 def get_audit_report(
     student_id: str,
+    request: Request,
     strict: bool = Query(default=False),
+    current_user=Depends(get_optional_user),
 ):
+    apply_rate_limit(request, current_user)
+
     student = get_student(student_id)
     history = student["history"]
     plan = student["plan"]
@@ -550,20 +791,23 @@ def get_audit_report(
 
     total_earned = calculate_total_earned(history)
     total_planned = calculate_total_planned(plan)
-    total_remaining = max(0, 120 - total_earned - total_planned)
+    total_remaining = max(
+        0,
+        GRADUATION_CREDIT_TARGET - total_earned - total_planned,
+    )
 
     has_issues = bool(timeline_validation or cross_list_violations)
 
     if has_issues and strict:
-        status = "failed"
+        audit_status = "failed"
     elif has_issues:
-        status = "warning"
+        audit_status = "warning"
     else:
-        status = "ok"
+        audit_status = "ok"
 
     return {
         "student_id": student_id,
-        "status": status,
+        "status": audit_status,
         "timeline_validation": timeline_validation,
         "cross_list_violations": cross_list_violations,
         "credit_summary": {
@@ -571,4 +815,106 @@ def get_audit_report(
             "total_planned": total_planned,
             "total_remaining_for_graduation": total_remaining,
         },
+    }
+
+
+def build_recommendation_pathway(history):
+    completed = completed_courses_by_code(history)
+    completed_keys = set(completed.keys())
+
+    remaining_catalog = {}
+
+    for course_key, course in app.state.catalog.items():
+        if course_key in completed_keys:
+            continue
+
+        remaining_catalog[course_key] = course
+
+    graph = {}
+    indegree = {}
+
+    for course_key in remaining_catalog:
+        graph[course_key] = []
+        indegree[course_key] = 0
+
+    for course_key, course in remaining_catalog.items():
+        for prerequisite in course["prerequisites"]:
+            prerequisite_key = normalize_code(prerequisite)
+
+            if prerequisite_key in completed_keys:
+                continue
+
+            if prerequisite_key not in remaining_catalog:
+                continue
+
+            graph[prerequisite_key].append(course_key)
+            indegree[course_key] += 1
+
+    ready = []
+
+    for course_key, degree in indegree.items():
+        if degree == 0:
+            ready.append(course_key)
+
+    ready.sort()
+    pathway = []
+    current_term = RECOMMENDATION_START_TERM
+    scheduled_count = 0
+
+    while ready:
+        current_level = ready
+        ready = []
+        courses_for_term = []
+
+        for course_key in current_level:
+            scheduled_count += 1
+            courses_for_term.append(remaining_catalog[course_key]["course_code"])
+
+            for dependent_key in graph[course_key]:
+                indegree[dependent_key] -= 1
+
+                if indegree[dependent_key] == 0:
+                    ready.append(dependent_key)
+
+        pathway.append(
+            {
+                "term": current_term,
+                "courses": courses_for_term,
+            }
+        )
+
+        ready.sort()
+        current_term = next_recommendation_term(current_term)
+
+    if scheduled_count < len(remaining_catalog):
+        unscheduled = []
+
+        for course_key in remaining_catalog:
+            if indegree[course_key] > 0:
+                unscheduled.append(course_key)
+
+        unscheduled.sort()
+
+        if unscheduled:
+            pathway.append(
+                {
+                    "term": current_term,
+                    "courses": [
+                        remaining_catalog[course_key]["course_code"]
+                        for course_key in unscheduled
+                    ],
+                }
+            )
+
+    return pathway
+
+
+@app.get("/api/v1/students/{student_id}/recommendations")
+def get_recommendations(student_id: str, current_user=Depends(get_current_user)):
+    require_owner_or_admin(student_id, current_user)
+    student = get_student(student_id)
+
+    return {
+        "student_id": student_id,
+        "recommended_pathway": build_recommendation_pathway(student["history"]),
     }
